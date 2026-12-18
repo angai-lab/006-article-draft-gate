@@ -15,6 +15,13 @@
       "Write(work/jobs/*/sources/**)",
       "Edit(work/jobs/*/out/**)",
       "Write(work/jobs/*/out/**)",
+      "Bash(*work/STOP*)",
+      "Edit(work/STOP)",
+      "Write(work/STOP)",
+      "Edit(work/jobs/*/origin.json)",
+      "Write(work/jobs/*/origin.json)",
+      "Edit(work/jobs/*/prev/**)",
+      "Write(work/jobs/*/prev/**)",
       "WebFetch",
       "WebSearch"
     ]

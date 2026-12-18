@@ -17,6 +17,8 @@ class Rules:
     allowed_hosts: tuple[str, ...]
     quote_min: int
     quote_max: int
+    strong_phrases: tuple[str, ...]   # 直しで増えたら、資料に在ることを求める言い方(初、最大 など)
+    known_words: tuple[str, ...]      # 直しで増えてよい語(資料に無くても止めない)
     raw: bytes  # 版のハッシュに入れる。決まりを変えたら、承認は効かなくなる
 
 
@@ -59,6 +61,8 @@ def load_rules(path: Path) -> Rules:
         allowed_hosts=tuple(h.lower() for h in _strs(article, "allowed_hosts", "[article]")),
         quote_min=_int(article, "quote_min", 8, "[article]"),
         quote_max=_int(article, "quote_max", 200, "[article]"),
+        strong_phrases=_strs(article, "strong_phrases", "[article]"),
+        known_words=_strs(article, "known_words", "[article]"),
         raw=raw,
     )
     if rules.body_min > rules.body_max:

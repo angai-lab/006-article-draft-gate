@@ -1,4 +1,5 @@
 """下書きを、資料と決まりに照らす。AI は呼ばない。見るのは「資料に在るか」までで、正しいかは見ない。"""
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -73,10 +74,46 @@ class Result:
     body_chars: int
     sentences: list[Sentence]
     claims: dict[str, dict]
+    added: tuple[str, ...] = ()     # 直す前の版に無かった、名前と強い言い方(検査に通ったものも入る。紙に並べる)
+    origin: tuple[tuple[str, str], ...] = ()   # (資料の名前, 取ってきた先)
 
     @property
     def ok(self) -> bool:
         return not self.findings
+
+
+# 直しで増えたかを見る「名前」。英字で始まる語と、カタカナ3字以上の並び。漢字の名前は、形からは見分けられない(見ない)
+_LATIN_WORD = re.compile(r"[A-Za-z][A-Za-z0-9+#.-]*[A-Za-z0-9+#]|[A-Za-z]{2,}")
+_KATAKANA = re.compile(r"[ァ-ヴー]{3,}")
+
+
+def names(text: str) -> list[str]:
+    """文の中の、名前に見える語(出てきた順、重なりなし)。リンク先とメールアドレスの中は見ない。"""
+    plain = norm(MAIL.sub(" ", URL.sub(" ", text)))
+    found = [(m.start(), m.group(0)) for m in _LATIN_WORD.finditer(plain)]
+    found += [(m.start(), m.group(0).strip("ー")) for m in _KATAKANA.finditer(plain)]
+    out: list[str] = []
+    for _, w in sorted(found):
+        if len(w) >= 2 and w not in out:
+            out.append(w)
+    return out
+
+
+def load_origin(job: Job) -> tuple[list[dict], str]:
+    """出どころの一覧と、読めなかったときの理由。無ければ空。"""
+    if not job.origin.is_file():
+        return [], ""
+    try:
+        data = json.loads(read_text(job.origin.read_bytes()))
+        items = data["pages"]
+        ok = isinstance(items, list) and all(
+            isinstance(i, dict) and all(isinstance(i.get(k), str) for k in ("name", "url", "sha256")) for i in items
+        )
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
+        ok, items = False, []
+    if not ok:
+        return [], "出どころの一覧(origin.json)を読めません。取る係(draft-flow research)で、取りなおしてください。"
+    return items, ""
 
 
 def _clean_hit(source: str, quote: str) -> bool:
@@ -195,6 +232,18 @@ def run_checks(job: Job, rules: Rules, draft_bytes: bytes | None = None) -> Resu
             findings.append(Finding("C1", None, f"資料「{name}」を読めません。UTF-8 で保存しなおしてください。"))
     if not job.sources():
         findings.append(Finding("C1", None, "資料が1つもありません。sources フォルダに、もとにする資料(.md か .txt)を置いてください。"))
+
+    # 取ってきた資料は、取ったときの中身のままであること。あとから1文を足して根拠にする、を止める
+    pages, problem = load_origin(job)
+    if problem:
+        findings.append(Finding("C1", None, problem))
+    raw_sources = job.sources()
+    for page in pages:
+        data = raw_sources.get(page["name"])
+        if data is None:
+            findings.append(Finding("C1", None, f"取ってきた資料「{page['name'][:60]}」が、sources フォルダにありません。取りなおしてください。"))
+        elif hashlib.sha256(data).hexdigest() != page["sha256"]:
+            findings.append(Finding("C1", None, f"取ってきた資料「{page['name'][:60]}」が、取ったときの中身と違います。手で直さず、取りなおしてください。"))
 
     claims = _load_claims(job, findings)
     lines = draft.split("\n")
@@ -343,5 +392,40 @@ def run_checks(job: Job, rules: Rules, draft_bytes: bytes | None = None) -> Resu
         if not ok:
             findings.append(Finding("C7", no, f"リンク先「{(netloc or t)[:60]}」は、決まりの allowed_hosts にありません。消すか、責任者に決まりへの追加を相談してください。"))
 
+    # C9 直しで増えた名前と強い言い方は、資料・企画・直しを頼んだ人の言葉のどれかに在ること。
+    # 直しを頼むと、頼んでいない所まで話が広がることがある。直す前の版が在るときだけ見る
+    added: list[str] = []
+    if job.prev_draft.is_file():
+        try:
+            prev = norm(shown(strip_marks(read_text(job.prev_draft.read_bytes()))))
+            note = read_text(job.prev_note.read_bytes()) if job.prev_note.is_file() else ""
+        except UnicodeDecodeError:
+            prev, note = "", ""
+            findings.append(Finding("C1", None, "直す前の版(prev)を読めません。直しを、頼みなおしてください。"))
+        brief = read_text(job.brief.read_bytes()) if job.brief.is_file() else ""
+        haystack = ("".join(sources.values()) + squeeze(brief) + squeeze(note)).casefold()
+        known = {norm(w) for w in rules.known_words}
+        prev_names = set(names(prev))
+        prev_flat = squeeze(prev)
+        visible_lines = [norm(shown(raw)) for raw in body_lines]
+        # 強い言い方は、行をまたいでも、空白をはさんでも、同じ語として数える。前の版より回数が増えていたら「増えた」
+        flat = squeeze("".join(visible_lines))
+        words: list[tuple[str, str, int | None]] = []
+        for no, visible in enumerate(visible_lines, 1):
+            words += [(w, "名前", no) for w in names(visible) if w not in prev_names]
+        for p in rules.strong_phrases:
+            w = squeeze(norm(p))
+            if w and flat.count(w) > prev_flat.count(w):
+                line = next((no for no, v in enumerate(visible_lines, 1) if w in squeeze(v)), None)
+                words.append((w, "強い言い方", line))
+        seen: set[str] = set()
+        for w, kind, no in words:
+            if w in seen or w in known:
+                continue
+            seen.add(w)
+            added.append(w)
+            if squeeze(w).casefold() not in haystack:
+                findings.append(Finding("C9", no, f"直しで増えた{kind}「{w[:40]}」が、資料にも、直しの頼みにもありません。消すか、資料に在る言い方にしてください。"))
+
     findings = sorted(set(findings), key=lambda f: (f.line or 0, f.code, f.message))
-    return Result(findings, title, body_chars, sentences, claims)
+    return Result(findings, title, body_chars, sentences, claims, tuple(added), tuple((p["name"], p["url"]) for p in pages))

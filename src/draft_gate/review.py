@@ -16,6 +16,16 @@ def build_review(job: Job, result: Result, bundle: str) -> str:
         f"- 版: {bundle[:12]}",
         f"- 資料: {'、'.join(job.sources()) or '(なし)'}",
         "",
+    ]
+    if result.origin:
+        out += ["## 取ってきた資料の出どころ", "", "プログラムが自分で開いて取ったページです。一節が在ることは確かめましたが、**そのページを信じてよいか**は、人が開いて確かめます。", ""]
+        out += [f"- {_cell(name)} ← {_cell(url)}" for name, url in result.origin]
+        out += [""]
+    if job.prev_draft.is_file():
+        out += ["## 直しで増えた名前と強い言い方", "", "直す前の版に無かった語です。資料か、直しの頼みに在ることは確かめました。頼んだ直しの範囲に収まっているかを見ます。", ""]
+        out += [f"- {_cell(w)}" for w in result.added] or ["- (ありません)"]
+        out += [""]
+    out += [
         "プログラムが確かめたのは「一節が資料にそのまま在ること」と「数が一節の中に在ること」までです。",
         "**一節が、本文の言っていることを本当に支えているか**は、下の表で人が確かめます。",
         "",

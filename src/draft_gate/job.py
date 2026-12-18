@@ -52,6 +52,21 @@ class Job:
     def out(self) -> Path:
         return self.dir / "out"
 
+    @property
+    def origin(self) -> Path:
+        """取ってきた資料の出どころ(どのページを、いつ、どの中身で取ったか)。取る係のプログラムが書く。"""
+        return self.dir / "origin.json"
+
+    @property
+    def prev_draft(self) -> Path:
+        """直しを頼んだときの、直す前の下書き。直しで増えたものを照らす相手。"""
+        return self.dir / "prev" / "draft.md"
+
+    @property
+    def prev_note(self) -> Path:
+        """直しを頼んだ人の言葉。ここに在る語は、直しで増えてよい。"""
+        return self.dir / "prev" / "note.md"
+
     def require(self) -> "Job":
         if not self.dir.is_dir():
             raise GateError(f"記事「{self.id}」のフォルダがありません: {self.dir}。先に draft-gate new {self.id} を実行してください。")
@@ -112,6 +127,10 @@ def bundle_hash(job: Job, rules: Rules, draft: bytes | None = None) -> str | Non
     add("claims", job.claims.read_bytes())
     add("rules", rules.raw)
     add("brief", job.brief.read_bytes() if job.brief.is_file() else b"")
+    # 出どころと、直す前の版も、検査の結果を変える。在るときだけ入れる(無い記事の版は、前と同じ値のまま)
+    for label, path in (("origin", job.origin), ("prev-draft", job.prev_draft), ("prev-note", job.prev_note)):
+        if path.is_file():
+            add(label, path.read_bytes())
     for name, data in job.sources().items():
         add("source:" + name, data)
     return h.hexdigest()

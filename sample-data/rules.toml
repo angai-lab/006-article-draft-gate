@@ -16,3 +16,25 @@ banned_phrases = ["絶対", "必ず", "業界最安", "No.1", "日本一", "格�
 allowed_hosts = ["sample-reform.example"]
 quote_min = 8           # 根拠の一節の長さ(字)。短すぎる一節は、何の根拠にもならない
 quote_max = 120
+# 直しで増えたら、資料に在ることを求める言い方。直しを頼むと、頼んでいない所まで話が大きくなることがあるため
+# 1字の語(「初」)は、ほかの語(「最初」「初日」)の一部に当たるので、2字以上で書きます
+strong_phrases = ["業界初", "日本初", "最大", "最高", "最短", "最安", "唯一", "保証"]
+# 直しで増えてよい語(資料に無くても止めない)
+known_words = ["ポイント", "メリット", "タイミング"]
+
+# ここから下は、回す係(draft-flow)の決まり。関所(draft-gate)だけを使うなら、要りません。
+[flow]
+ai_command = ["claude"]      # AI を呼ぶコマンド
+researcher_model = "sonnet"  # 調べる係
+writer_model = "sonnet"      # 書く係
+max_rounds = 3               # 検査に通らないとき、何回まで書きなおさせるか
+max_runs_per_day = 6         # 1日に回してよい回数(全部の記事を合わせて)。超えたら、その日は回さない
+ai_timeout_sec = 600
+
+[research]
+# プログラムが開いてよい先。ここに無い名前は、調べる係が挙げても開きません。
+# 見本は、手元で動かす架空のメーカーのページ(sample-data/site)を指しています。
+# 本番では、発表元の名前(例: "example.co.jp")を書き、allow_local を false にします。
+hosts = ["127.0.0.1"]
+allow_local = true           # true のあいだだけ、自分の機械(127.0.0.1)を、http で開く(見本とテスト用)
+max_pages = 3

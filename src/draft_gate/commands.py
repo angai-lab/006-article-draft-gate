@@ -28,6 +28,17 @@ def log_path(work: Path) -> Path:
     return work / "log.jsonl"
 
 
+STOP_NAME = "STOP"
+
+
+def stopped(work: Path) -> bool:
+    """止めるスイッチ。作業フォルダに STOP という名前のファイル(かフォルダ)が在るあいだ、外へ出る操作をしない。
+
+    中身は見ない。置くだけで止まり、消すだけで戻る(急ぐときに、考えずに使えること)。
+    """
+    return (work / STOP_NAME).exists()
+
+
 BRIEF_TEMPLATE = """# 企画。人が書きます。AI は、ここに書かれたことと sources の資料だけをもとに書きます。
 title_idea = ""      # 題の案
 reader = ""          # だれに向けて書くか
@@ -147,6 +158,8 @@ def cmd_export(work: Path, job_id: str, clock: Clock = now) -> tuple[Status, Pat
     entries = read_log(log_path(work))
     if not job.draft.is_file():
         raise Refused(f"記事「{job_id}」には、まだ下書きがありません。")
+    if stopped(work):
+        raise Refused(f"止めるスイッチが入っています: {work / STOP_NAME}。書き出しません。出してよくなったら、このファイルを消してください。")
     # 下書きは、ここで1回だけ読む。版の計算・検査・書き出す本文を、同じ中身から作る。
     # 2回読むと、その間に差し替えられた文が、承認した版の名前で出てしまう
     draft = job.draft.read_bytes()
@@ -166,6 +179,7 @@ def cmd_export(work: Path, job_id: str, clock: Clock = now) -> tuple[Status, Pat
         )
     # 入稿用は、根拠の印を外した本文。印は社内の確かめのためのもので、読者には見せない
     article = strip_marks(read_text(draft)).encode("utf-8")
+    urls = dict(result.origin)
     evidence = {
         "tool": f"draft-gate {__version__}",
         "job": job.id,
@@ -179,7 +193,10 @@ def cmd_export(work: Path, job_id: str, clock: Clock = now) -> tuple[Status, Pat
         "exported_at": clock(),
         "article_sha256": hashlib.sha256(article).hexdigest(),
         "claims": len(result.claims),
-        "sources": [{"name": n, "sha256": hashlib.sha256(d).hexdigest()} for n, d in job.sources().items()],
+        "sources": [
+            {"name": n, "sha256": hashlib.sha256(d).hexdigest(), **({"url": urls[n]} if n in urls else {})}
+            for n, d in job.sources().items()
+        ],
     }
     tmp = job.out / f".tmp-v{version}"
     if tmp.exists():
