@@ -30,7 +30,8 @@ MAX_NOTE = 2000
 MAX_DRAFT = 200_000
 _RETRY = ("timeout", "failed", "bad_answer")
 MAX_CLAIMS = 300_000
-_WEB_NAME = re.compile(r"web-([0-9]{1,6})\.txt")
+# 大文字と小文字を区別しないファイルの置き場(macOS の既定)では、Web-01.txt と web-01.txt は同じファイル。名前は、区別せずに見る
+_WEB_NAME = re.compile(r"web-([0-9]{1,6})\.txt", re.I)
 _KANJI_DIGITS = "〇一二三四五六七八九十百千万億兆"
 _DRAFT, _CLAIMS, _END = "=====DRAFT=====", "=====CLAIMS=====", "=====END====="
 
@@ -74,9 +75,26 @@ def _guard(work: Path, flow: FlowRules, entries: list, today: str) -> None:
         raise Refused(f"今日は、もう {used} 回 回しました(上限は rules.toml の [flow] max_runs_per_day = {flow.max_runs_per_day})。あした回すか、上限を人が見なおしてください。")
 
 
-def _ask(ai: Ai, role: str, prompt: str, parse: Callable[[str], object]):
+def _start(work: Path, flow: FlowRules, job: Job, clock: Clock, mode: str) -> None:
+    """回しはじめを記録する。回数を数えるのと書くのを、記録の錠の中で1つの操作にする(同時に始めた2つが、どちらも上限の内と数えないように)。"""
+    at = clock()
+    append(log_path(work), at=at, job=job.id, event="run_started", bundle=None, data={"mode": mode},
+           guard=lambda entries: _guard(work, flow, entries, at[:10]))
+
+
+def unfinished(work: Path, job_id: str) -> bool:
+    """前の回が、終わりの行を書かずに終わっているか(強制終了、電源が切れた、など)。記録から、その場で見る。"""
+    last = ""
+    for e in read_log(log_path(work)):
+        if e.job == job_id and e.event in ("run_started", "run_finished"):
+            last = e.event
+    return last == "run_started"
+
+
+def _ask(ai: Ai, role: str, prompt: str, parse: Callable[[str], object], work: Path):
     """AI に頼み、答えを決まった形に読む。一時的な失敗は、1回だけやりなおす。ログイン切れなど、待っても直らないものは、すぐ返す。"""
     for attempt in (1, 2):
+        _stop_check(work)   # やりなおしの前にも見る。止めるスイッチを置いたあとで、もう1回 AI を動かさない
         try:
             return parse(ai(role, prompt))
         except agents.AgentError as e:
@@ -115,6 +133,11 @@ def _parse_writer(text: str) -> tuple[str, dict]:
         flat = (str, int, float, bool, type(None))
         if not all(isinstance(i, dict) and all(isinstance(v, flat) for v in i.values()) for i in claims["claims"]):
             raise ValueError
+        # 制御の字(端末の表示を書きかえる字)が在る答えは、受けない。この字は、検査の理由の文として画面に出る
+        for i in claims["claims"]:
+            for v in (*i.keys(), *i.values()):
+                if isinstance(v, str) and any(unicodedata.category(ch)[0] == "C" and ch not in "\n\t" for ch in v):
+                    raise ValueError
         claims = {"claims": claims["claims"]}
         (draft + json.dumps(claims, ensure_ascii=False)).encode("utf-8")   # 字として書けない符号(片割れのサロゲート)が在れば、ここで落ちる
     except (ValueError, RecursionError):
@@ -130,21 +153,19 @@ def _research(work: Path, job_id: str, *, answer: str | None = None, ai: Ai | No
     """
     rules, flow, job, entries = _open(work, job_id)
     _stop_check(work)
-    if not flow.hosts:
-        raise GateError("開いてよい先が、決まりにありません。rules.toml の [research] hosts に、発表元の名前を書いてください。")
+    _research_preflight(job, flow)
     ai = ai or (lambda role, prompt: agents.call(flow, role, prompt))
-    pages, problem = load_origin(job)
-    if problem:
-        raise GateError(problem)
+    pages, _ = load_origin(job)
     if answer is None:
         prompt = researcher_prompt(job.brief.read_text(encoding="utf-8"), flow.hosts, flow.max_pages, rules.quote_min, rules.quote_max)
-        asked = _ask(ai, "researcher", prompt, _parse_research)
+        asked = _ask(ai, "researcher", prompt, _parse_research, work)
     else:
         asked = _parse_research(answer)
     known = {p["url"] for p in pages}
     out = Research(asked=len(asked))
     # 番号は、出どころの一覧と、いま在るファイルの両方から決める。人が置いた web-01.txt を、黙って上書きしない
     taken = [p["name"] for p in pages] + ([f.name for f in job.sources_dir.iterdir()] if job.sources_dir.is_dir() else [])
+    whole = lambda text, i, j: _whole_at(text, i, j)
     next_no = max((int(m.group(1)) for m in map(_WEB_NAME.fullmatch, taken) if m), default=0) + 1
     for item in asked[:flow.max_pages]:
         url = item["url"].strip()
@@ -167,7 +188,7 @@ def _research(work: Path, job_id: str, *, answer: str | None = None, ai: Ai | No
             q = " ".join("".join(ch for ch in q[:rules.quote_max * 4] if unicodedata.category(ch)[0] != "C" or ch in "\n\t").split())
             sq = squeeze(q)
             # AI が写したと言う一節を、取ったページと照らす。在ったものだけを、書く係に渡す
-            if rules.quote_min <= len(sq) <= rules.quote_max and len(q) <= rules.quote_max * 2 and sq in text and _clean_hit(text, sq) and _whole_number(text, sq) and q not in kept:
+            if rules.quote_min <= len(sq) <= rules.quote_max and len(q) <= rules.quote_max * 2 and _clean_hit(text, sq, whole) and q not in kept:
                 kept.append(q)
             else:
                 out.dropped += 1
@@ -202,7 +223,8 @@ def research(work: Path, job_id: str, *, answer: str | None = None, ai: Ai | Non
     """調べる所だけを回す。これも、1日の回数に数える(調べる係の AI と、外への取得を、上限の外に置かない)。"""
     _, flow, job, entries = _open(work, job_id)
     _guard(work, flow, entries, clock()[:10])
-    append(log_path(work), at=clock(), job=job.id, event="run_started", bundle=None, data={"mode": "research"})
+    _research_preflight(job, flow)
+    _start(work, flow, job, clock, "research")
     try:
         out = _research(work, job_id, answer=answer, ai=ai, transport=transport, resolve=resolve, clock=clock)
     except BaseException as e:
@@ -212,12 +234,26 @@ def research(work: Path, job_id: str, *, answer: str | None = None, ai: Ai | Non
     return out
 
 
+def _research_preflight(job: Job, flow: FlowRules) -> None:
+    """調べる前に、入力のまちがいを見つける。回数に数える前に呼ぶ。"""
+    if not flow.hosts:
+        raise GateError("開いてよい先が、決まりにありません。rules.toml の [research] hosts に、発表元の名前を書いてください。")
+    _, problem = load_origin(job)
+    if problem:
+        raise GateError(problem)
+    _text(job.brief)
+
+
+def _whole_at(text: str, i: int, j: int) -> bool:
+    """この出現が、漢数字で書いた数の途中から切り出したものでないか(「百二十万円」から「二十万円」を取らせない)。"""
+    before, after = text[i - 1:i] if i else "", text[j:j + 1]
+    return not (before and before in _KANJI_DIGITS and text[i] in _KANJI_DIGITS) and not (after and after in _KANJI_DIGITS and text[j - 1] in _KANJI_DIGITS)
+
+
 def _whole_number(text: str, quote: str) -> bool:
-    """漢数字で書いた数の途中から、切り出していないか(「百二十万円」から「二十万円」を取らせない)。"""
-    at = text.find(quote)
+    at = text.find(quote) if quote else -1
     while at >= 0:
-        before, after = text[at - 1:at], text[at + len(quote):at + len(quote) + 1]
-        if not (before and before in _KANJI_DIGITS and quote[0] in _KANJI_DIGITS) and not (after and after in _KANJI_DIGITS and quote[-1] in _KANJI_DIGITS):
+        if _whole_at(text, at, at + len(quote)):
             return True
         at = text.find(quote, at + 1)
     return False
@@ -273,7 +309,8 @@ def _materials(job: Job, flow: FlowRules) -> str:
     return "\n\n".join(blocks)
 
 
-def _write_loop(work: Path, job: Job, rules: Rules, flow: FlowRules, ai: Ai, clock: Clock, *, note: str, first_findings: str) -> tuple[Status, Result, int, list[list[str]]]:
+def _write_loop(work: Path, job: Job, rules: Rules, flow: FlowRules, ai: Ai, clock: Clock, *, note: str, first_findings: str,
+                prepare: Callable[[], None] | None = None) -> tuple[Status, Result, int, list[list[str]]]:
     findings = first_findings
     status = result = None
     history: list[list[str]] = []
@@ -283,7 +320,11 @@ def _write_loop(work: Path, job: Job, rules: Rules, flow: FlowRules, ai: Ai, clo
         claims = _text(job.claims)[:MAX_CLAIMS] if job.claims.is_file() else ""
         prompt = writer_prompt(settings=_settings(rules), brief=_text(job.brief), materials=_materials(job, flow),
                                previous=_safe(previous), claims=_safe(claims) if previous else "", findings=findings, note=_safe(note))
-        draft, claims_obj = _ask(ai, "writer", prompt, _parse_writer)
+        draft, claims_obj = _ask(ai, "writer", prompt, _parse_writer, work)
+        if prepare is not None:
+            # 直す前の版を取っておくのは、答えを受け取ってから。AI を待つあいだ(長い)は、ファイルを頼む前のままにしておく
+            prepare()
+            prepare = None
         # AI が返したのは文字だけ。ファイルに書くのは、このプログラム。書く先は、下書きと根拠の一覧の2つに限る
         write_atomic(job.draft, draft.encode("utf-8"))
         write_atomic(job.claims, (json.dumps(claims_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
@@ -313,7 +354,9 @@ def run(work: Path, job_id: str, *, do_research: bool = True, ai: Ai | None = No
         raise GateError(f"企画が書かれていません: {job.brief}。題の案(title_idea)から書いてください。")
     ai = ai or (lambda role, prompt: agents.call(flow, role, prompt))
     _preflight(job, flow, need_sources=not (do_research and flow.hosts and result is None))
-    append(log_path(work), at=clock(), job=job.id, event="run_started", bundle=None, data={"mode": "new"})
+    if do_research and flow.hosts and result is None:
+        _research_preflight(job, flow)
+    _start(work, flow, job, clock, "new")
     try:
         found = None
         if do_research and flow.hosts and result is None:
@@ -364,34 +407,46 @@ def revise(work: Path, job_id: str, note: str, *, ai: Ai | None = None, clock: C
     ai = ai or (lambda role, prompt: agents.call(flow, role, prompt))
     _preflight(job, flow, need_sources=True)
     _, before = job_status(job, rules, entries)
+    passing = before is not None and before.ok
+    if not passing and not job.prev_draft.is_file():
+        # 比べるもとにするのは、検査に通っている版だけ。通っていない下書きをもとにすると、止めた語が「前から在った」ことになる
+        raise Refused(f"記事「{job_id}」の下書きは、まだ検査に通っていません。直しを頼めるのは、通った版だけです。先に draft-flow run {job_id} で、通してください。")
     kept = {p: (p.read_bytes() if p.is_file() else None) for p in (job.draft, job.claims, job.prev_draft, job.prev_note)}
-    append(log_path(work), at=clock(), job=job.id, event="run_started", bundle=None, data={"mode": "revise"})
+    _start(work, flow, job, clock, "revise")
 
-    def restore() -> None:
-        for p, data in kept.items():
-            if data is None:
-                p.unlink(missing_ok=True)
-            else:
-                write_atomic(p, data)
-        cmd_check(work, job.id, clock)   # 見比べる紙を、戻した版のものに作りなおす
-
-    try:
-        if before is not None and before.ok or not job.prev_draft.is_file():
-            # 比べるもとにするのは、検査に通っている版だけ。通らなかった下書きをもとにすると、止めた語が「前から在った」ことになる
+    def prepare() -> None:
+        if passing:
             write_atomic(job.prev_draft, kept[job.draft])
             write_atomic(job.prev_note, (note + "\n").encode("utf-8"))
         else:
             old = _text(job.prev_note) if job.prev_note.is_file() else ""
             write_atomic(job.prev_note, (old.rstrip("\n") + "\n" + note + "\n").lstrip("\n").encode("utf-8"))
-        status, result, rounds, history = _write_loop(work, job, rules, flow, ai, clock, note=note, first_findings="")
+
+    def restore() -> None:
+        for p, data in kept.items():
+            if data is None:
+                p.unlink(missing_ok=True)
+            elif not p.is_file() or p.read_bytes() != data:
+                write_atomic(p, data)
+        try:
+            cmd_check(work, job.id, clock)   # 見比べる紙を、戻した版のものに作りなおす
+        except (GateError, OSError):
+            pass   # ファイルは戻っている。紙を作りなおせない理由(決まりが読めない、など)は、次の check で出る
+
+    try:
+        try:
+            status, result, rounds, history = _write_loop(work, job, rules, flow, ai, clock, note=note, first_findings="", prepare=prepare)
+        except BaseException:
+            restore()
+            raise
+        if not result.ok:
+            failed = result
+            restore()
+            status, _ = job_status(job, rules, read_log(log_path(work)))
+            result = failed
     except BaseException as e:
-        restore()
+        # 戻す途中で別の失敗が起きても、終わりの行は、かならず書く
         _finish(work, job, clock, result="error", kind=_kind(e))
         raise
-    if not result.ok:
-        failed = result
-        restore()
-        status, _ = job_status(job, rules, read_log(log_path(work)))
-        result = failed
     _finish(work, job, clock, result="pass" if result.ok else "fail", rounds=rounds)
     return Outcome(status, result, rounds, None, history, restored=not result.ok)

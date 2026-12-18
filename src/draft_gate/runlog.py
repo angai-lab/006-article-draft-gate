@@ -65,7 +65,8 @@ def read_log(path: Path) -> list[Entry]:
     return entries
 
 
-def append(path: Path, *, at: str, job: str, event: str, bundle: str | None, data: dict) -> Entry:
+def append(path: Path, *, at: str, job: str, event: str, bundle: str | None, data: dict, guard=None) -> Entry:
+    """guard を渡すと、書く直前に、いまの記録を渡して呼ぶ(錠の中)。「数えてから書く」を、1つの操作にするため。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     # 前の行を読んでから書くまでを、1つの操作にする。2つのコマンドが同時に書くと、同じ番号の行が2つできて鎖が切れる。
     # 錠は「先に作れた者が持つ」ファイル。標準の機能だけで、どの OS でも同じに動く
@@ -85,6 +86,8 @@ def append(path: Path, *, at: str, job: str, event: str, bundle: str | None, dat
             time.sleep(0.05)
     try:
         entries = read_log(path)  # 壊れた記録の後ろには書き足さない
+        if guard is not None:
+            guard(entries)
         prev = entries[-1].line_hash if entries else GENESIS
         rec = {"seq": len(entries) + 1, "at": at, "job": job, "event": event, "bundle": bundle, "data": data, "prev": prev}
         raw = json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")

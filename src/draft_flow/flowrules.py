@@ -11,6 +11,11 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 _HOST_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 # 名前の末尾が、だれでも取れる区切り(co.jp、com.au など)だけの書き方。その下の全部の会社を許すことになる
 _SHARED = {"co", "ne", "or", "go", "ac", "ed", "gr", "lg", "ad", "com", "net", "org", "gov", "edu"}
+# だれでも、その下に自分の名前を作れる所(おもなものだけ。全部は並べきれない)。ここを書くと、他人のページも開いてよいことになる
+_OPEN = {"github.io", "gitlab.io", "blogspot.com", "appspot.com", "herokuapp.com", "amazonaws.com", "cloudfront.net", "vercel.app", "netlify.app",
+         "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "azurewebsites.net", "wordpress.com", "hatenablog.com", "wixsite.com"}
+# コマンドとモデルの名前に使える字。「-」で始まる語は、AI への指定として読まれる(許しを飛ばす指定を、ここから足させない)
+_WORD = re.compile(r"[A-Za-z0-9_./~][A-Za-z0-9_./~:@+\[\]-]*")
 
 
 @dataclass(frozen=True)
@@ -29,10 +34,17 @@ class FlowRules:
     max_source_chars: int
 
 
-def _int(table: dict, key: str, default: int, where: str, low: int = 1) -> int:
+def _int(table: dict, key: str, default: int, where: str, high: int, low: int = 1) -> int:
     value = table.get(key, default)
-    if not isinstance(value, int) or isinstance(value, bool) or value < low:
-        raise GateError(f"rules.toml の {where} {key} は、{low} 以上の整数で書いてください。")
+    # 上にも限りを置く。けたを打ちまちがえた数で、上限が無いのと同じになるのを防ぐ
+    if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+        raise GateError(f"rules.toml の {where} {key} は、{low} から {high} までの整数で書いてください。")
+    return value
+
+
+def _word(value: str, key: str) -> str:
+    if not _WORD.fullmatch(value):
+        raise GateError(f"rules.toml の [flow] {key} の「{value[:40]}」は、使えません。コマンドやモデルの名前だけを書いてください(「-」で始まる指定や、空白・記号は書けません)。")
     return value
 
 
@@ -69,23 +81,30 @@ def load_flow_rules(path: Path) -> FlowRules:
             if not allow_local:
                 raise GateError(f"rules.toml の [research] hosts の「{h}」は、自分の機械です。見本で試すときだけ、allow_local = true と合わせて書いてください。")
             continue
+        if allow_local:
+            # 自分の機械を許しているあいだは、外の先を書かせない。外のページからの転送で、自分の機械の好きなポートに届いてしまう
+            raise GateError(f"rules.toml の [research] allow_local = true のあいだは、hosts に自分の機械(127.0.0.1 など)だけを書けます。「{h[:60]}」を開くなら、allow_local を false にしてください。")
         labels = h.split(".")
-        if not _HOST_NAME.fullmatch(h) or (len(labels) == 2 and labels[0] in _SHARED):
+        if not _HOST_NAME.fullmatch(h) or (len(labels) == 2 and labels[0] in _SHARED) or any(h == o or h.endswith("." + o) and o == "amazonaws.com" for o in _OPEN):
             raise GateError(
                 f"rules.toml の [research] hosts の「{h[:60]}」は、使えません。発表元の名前だけを書いてください(例: \"example.co.jp\")。"
-                "https:// や、ポート、* や、前後の点は書きません。「jp」「co.jp」のような、広すぎる名前も書けません。"
+                "https:// や、ポート、* や、前後の点は書きません。「jp」「co.jp」「github.io」のような、広すぎる名前も書けません。"
             )
+    command = _strs(flow, "ai_command", ["claude"], "[flow]")
+    if len(command) != 1:
+        raise GateError("rules.toml の [flow] ai_command は、コマンドの名前を1つだけ書いてください(例: [\"claude\"])。指定は、このプログラムが付けます。")
+    _word(command[0], "ai_command")
     return FlowRules(
-        ai_command=_strs(flow, "ai_command", ["claude"], "[flow]"),
-        researcher_model=_str(flow, "researcher_model", "sonnet", "[flow]"),
-        writer_model=_str(flow, "writer_model", "sonnet", "[flow]"),
-        ai_timeout=_int(flow, "ai_timeout_sec", 600, "[flow]"),
-        max_rounds=_int(flow, "max_rounds", 3, "[flow]"),
-        max_runs_per_day=_int(flow, "max_runs_per_day", 3, "[flow]"),
+        ai_command=command,
+        researcher_model=_word(_str(flow, "researcher_model", "sonnet", "[flow]"), "researcher_model"),
+        writer_model=_word(_str(flow, "writer_model", "sonnet", "[flow]"), "writer_model"),
+        ai_timeout=_int(flow, "ai_timeout_sec", 600, "[flow]", 3600),
+        max_rounds=_int(flow, "max_rounds", 3, "[flow]", 10),
+        max_runs_per_day=_int(flow, "max_runs_per_day", 3, "[flow]", 100),
         hosts=hosts,
         allow_local=allow_local,
-        max_pages=_int(research, "max_pages", 3, "[research]"),
-        max_bytes=_int(research, "max_bytes", 2_000_000, "[research]"),
-        fetch_timeout=_int(research, "timeout_sec", 20, "[research]"),
-        max_source_chars=_int(flow, "max_source_chars", 60_000, "[flow]"),
+        max_pages=_int(research, "max_pages", 3, "[research]", 20),
+        max_bytes=_int(research, "max_bytes", 2_000_000, "[research]", 20_000_000),
+        fetch_timeout=_int(research, "timeout_sec", 20, "[research]", 120),
+        max_source_chars=_int(flow, "max_source_chars", 60_000, "[flow]", 1_000_000),
     )

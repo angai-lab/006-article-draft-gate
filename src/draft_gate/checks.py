@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import tomllib
 from dataclasses import dataclass
 import unicodedata
 from urllib.parse import urlsplit
@@ -54,6 +55,10 @@ class Finding:
     line: int | None
     message: str
 
+    def __post_init__(self):
+        # 理由の文には、AI の答えや下書きの字が入る。端末の表示を書きかえる字(制御の字)は、ここで外す
+        object.__setattr__(self, "message", "".join(ch if unicodedata.category(ch)[0] != "C" else " " for ch in self.message))
+
     def render(self) -> str:
         where = f"{self.line}行目" if self.line else "全体"
         return f"[{self.code}] {where}: {self.message}"
@@ -99,6 +104,49 @@ def names(text: str) -> list[str]:
     return out
 
 
+_KATA_RUN = re.compile(r"[ァ-ヴー]+")
+_KATA_SPLIT = re.compile(r"[ァ-ヴー]+(?:[・\s]+[ァ-ヴー]+)+")
+
+
+def split_names(text: str, familiar: set[str]) -> list[str]:
+    """中黒・空白・改行で短く切った、カタカナの名前(「ダイ・キン」)を、つなげた形で返す。
+
+    切れはしのどれかが2字以下で、ほかの所に1語として出てこないときだけ拾う(「バス・トイレ」は拾わない)。
+    """
+    out: list[str] = []
+    for m in _KATA_SPLIT.finditer(norm(MAIL.sub(" ", URL.sub(" ", text)))):
+        pieces = re.split(r"[・\s]+", m.group(0))
+        joined = "".join(pieces).strip("ー")
+        if len(joined) >= 3 and any(len(p) < 3 and p not in familiar for p in pieces) and joined not in out:
+            out.append(joined)
+    return out
+
+
+def _brief_text(job: Job) -> str:
+    """企画のうち、「書いてよいこと」の側の字。書かないこと(must_not)と、コメント・項目の名前は入れない。"""
+    if not job.brief.is_file():
+        return ""
+    try:
+        data = tomllib.loads(read_text(job.brief.read_bytes()))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return ""
+    found: list[str] = []
+
+    def walk(v, depth=0):
+        if isinstance(v, str):
+            found.append(v)
+        elif isinstance(v, list) and depth < 8:
+            for i in v:
+                walk(i, depth + 1)
+        elif isinstance(v, dict) and depth < 8:
+            for k, i in v.items():
+                if k != "must_not":
+                    walk(i, depth + 1)
+
+    walk(data)
+    return "\n".join(found)
+
+
 def load_origin(job: Job) -> tuple[list[dict], str]:
     """出どころの一覧と、読めなかったときの理由。無ければ空。"""
     if not job.origin.is_file():
@@ -112,11 +160,11 @@ def load_origin(job: Job) -> tuple[list[dict], str]:
     except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
         ok, items = False, []
     if not ok:
-        return [], "出どころの一覧(origin.json)を読めません。取る係(draft-flow research)で、取りなおしてください。"
+        return [], "出どころの一覧(origin.json)を読めません。origin.json と、sources の web-番号.txt を消してから、取る係(draft-flow research)で、取りなおしてください。"
     return items, ""
 
 
-def _clean_hit(source: str, quote: str) -> bool:
+def _clean_hit(source: str, quote: str, also=None) -> bool:
     """一節が、資料の中で「数の途中から」切られていない所に在るか。「120万円」から「20万円」を切り出させない。
 
     数のひとかたまり = 数字、数字にはさまれた小数点とコンマ、後ろに続く桁の語。その内側に、一節の端が来ていないこと。
@@ -137,6 +185,8 @@ def _clean_hit(source: str, quote: str) -> bool:
             return True
         return False
 
+    if not quote:
+        return False
     start = 0
     while True:
         i = source.find(quote, start)
@@ -145,7 +195,8 @@ def _clean_hit(source: str, quote: str) -> bool:
         j = i + len(quote)
         head = joined(source[i - 1 : i] if i else "", quote[0], source[i - 2 : i - 1] if i >= 2 else "", quote[1:2])
         tail = joined(quote[-1], source[j : j + 1], quote[-2:-1], source[j + 1 : j + 2])
-        if not head and not tail:
+        # also は、同じ出現について、ほかに確かめたいこと(漢数字の途中でないか、など)。別々の出現で1つずつ通る、を許さない
+        if not head and not tail and (also is None or also(source, i, j)):
             return True
         start = i + 1
 
@@ -224,10 +275,12 @@ def run_checks(job: Job, rules: Rules, draft_bytes: bytes | None = None) -> Resu
         return empty
 
     sources: dict[str, str] = {}
+    plain_sources: list[str] = []   # 空白を詰める前の形(語の切れ目を見るとき用)
     for name, data in job.sources().items():
         try:
             # ファイル名は NFC にそろえる(macOS で作ったファイル名は、濁点が別の字になっていることがある)
             sources[unicodedata.normalize("NFC", name)] = squeeze(read_text(data))
+            plain_sources.append(norm(read_text(data)))
         except UnicodeDecodeError:
             findings.append(Finding("C1", None, f"資料「{name}」を読めません。UTF-8 で保存しなおしてください。"))
     if not job.sources():
@@ -402,10 +455,15 @@ def run_checks(job: Job, rules: Rules, draft_bytes: bytes | None = None) -> Resu
         except UnicodeDecodeError:
             prev, note = "", ""
             findings.append(Finding("C1", None, "直す前の版(prev)を読めません。直しを、頼みなおしてください。"))
-        brief = read_text(job.brief.read_bytes()) if job.brief.is_file() else ""
+        # 照らす相手の企画は、「書いてよいこと」の側だけ。「◯◯の名前は出さない」と書いた名前を、在ってよい字にしない
+        brief = _brief_text(job)
         haystack = ("".join(sources.values()) + squeeze(brief) + squeeze(note)).casefold()
         known = {norm(w) for w in rules.known_words}
         prev_names = set(names(prev))
+        around = "\n".join([prev, *plain_sources, norm(brief), norm(note)])
+        familiar = set(_KATA_RUN.findall(around))
+        # 英字の名前は、語として比べる(資料の長い語の一部に当たっただけでは、通さない)
+        latin_known = {w.casefold() for w in names(around)}
         prev_flat = squeeze(prev)
         visible_lines = [norm(shown(raw)) for raw in body_lines]
         # 強い言い方は、行をまたいでも、空白をはさんでも、同じ語として数える。前の版より回数が増えていたら「増えた」
@@ -413,6 +471,10 @@ def run_checks(job: Job, rules: Rules, draft_bytes: bytes | None = None) -> Resu
         words: list[tuple[str, str, int | None]] = []
         for no, visible in enumerate(visible_lines, 1):
             words += [(w, "名前", no) for w in names(visible) if w not in prev_names]
+        whole = "\n".join(visible_lines)
+        for w in split_names(whole, familiar):
+            if w not in prev_names and w not in familiar:
+                words.append((w, "名前", None))
         for p in rules.strong_phrases:
             w = squeeze(norm(p))
             if w and flat.count(w) > prev_flat.count(w):
@@ -424,7 +486,8 @@ def run_checks(job: Job, rules: Rules, draft_bytes: bytes | None = None) -> Resu
                 continue
             seen.add(w)
             added.append(w)
-            if squeeze(w).casefold() not in haystack:
+            missing = w.casefold() not in latin_known if kind == "名前" and w[:1].isascii() else squeeze(w).casefold() not in haystack
+            if missing:
                 findings.append(Finding("C9", no, f"直しで増えた{kind}「{w[:40]}」が、資料にも、直しの頼みにもありません。消すか、資料に在る言い方にしてください。"))
 
     findings = sorted(set(findings), key=lambda f: (f.line or 0, f.code, f.message))

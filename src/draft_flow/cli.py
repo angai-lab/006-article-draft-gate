@@ -1,11 +1,17 @@
 import argparse
+import signal
 import sys
 from pathlib import Path
 
 from draft_gate import __version__
 from draft_gate.errors import GateError
 
-from .flow import Outcome, Research, research, revise, run
+from .flow import Outcome, Research, research, revise, run, unfinished
+
+
+def _stop_cleanly(signum, frame):
+    # 端末を閉じた・止められたときも、Ctrl-C と同じ道で終わる(直しの途中なら、頼む前の版に戻してから終わる)
+    raise SystemExit(128 + signum)
 
 
 def _show_research(found: Research) -> None:
@@ -61,7 +67,16 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--note-file", help="直してほしいことを書いたファイル")
     args = p.parse_args(argv)
     work = Path(args.work)
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            try:
+                signal.signal(getattr(signal, name), _stop_cleanly)
+            except (ValueError, OSError):   # 主の糸でないとき(テストなど)は、付けられない
+                pass
     try:
+        if unfinished(work, args.job):
+            print("注意: 前の回が、途中で終わっています(記録に、終わりの行がありません)。強制終了や電源切れのときは、下書きが頼む前に戻っていないことがあります。"
+                  f"draft-gate status で、いまの状態を確かめてください: {args.job}", file=sys.stderr)
         if args.cmd == "run":
             return _show_outcome(run(work, args.job, do_research=not args.no_research), args.job)
         if args.cmd == "research":

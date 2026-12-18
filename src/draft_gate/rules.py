@@ -65,6 +65,8 @@ def load_rules(path: Path) -> Rules:
         known_words=_strs(article, "known_words", "[article]"),
         raw=raw,
     )
+    if rules.quote_min < 1:
+        raise GateError(f"{path} の [article] quote_min は、1 以上で書いてください(空の一節は、根拠になりません)。")
     if rules.body_min > rules.body_max:
         raise GateError(f"{path} の body_min が body_max より大きくなっています。")
     return rules

@@ -11,12 +11,13 @@ import ipaddress
 import re
 import socket
 import ssl
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Callable
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import quote, urldefrag, urljoin, urlsplit
 
 from .flowrules import LOCAL_HOSTS, FlowRules
 
@@ -24,12 +25,15 @@ MAX_HOPS = 3
 MAX_URL = 2000
 _HOST = re.compile(r"[a-z0-9.-]+(?::[0-9]+)?")
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([A-Za-z0-9_-]+)", re.I)
-# 本文から文字コードを拾うのは、meta の札の中だけ(コメントや、見える文の中の「charset=」は拾わない)
-_META_CHARSET = re.compile(rb"<meta\b[^>]{0,200}?charset\s*=\s*[\"']?([A-Za-z0-9_-]+)", re.I)
-# 使う文字コードは、日本語のページでふつうに使われるものだけ。ページが名前を指せるので、何でも受けると、見えている字と違う文を作れる
-_CODECS = {"utf-8", "shift_jis", "cp932", "euc_jp", "iso2022_jp", "ascii", "utf-8-sig"}
+# 使う文字コードは、日本語のページでふつうに使われるものだけ。ページが名前を指せるので、何でも受けると、見えている字と違う文を作れる。
+# ISO-2022-JP は入れない(切りかえの印の読み方が、ブラウザとこのプログラムでずれる)
+_CODECS = {"utf-8", "shift_jis", "cp932", "euc_jp", "ascii", "utf-8-sig"}
+MAX_DEPTH = 5000
+# 字の並ぶ向きを変える字。画面では「10」に見える所が、取り出すと「01」になる
+_BIDI = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 _TEXT_TYPES = ("text/html", "text/plain", "application/xhtml+xml")
-_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+# NAT64 と、IPv4 を移した形。どれも、中の網の IPv4 に届くことがある
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"), ipaddress.ip_network("::ffff:0:0:0/96"))
 
 
 class FetchRefused(Exception):
@@ -112,7 +116,8 @@ def check_url(url: str, rules: FlowRules, resolve: Resolver) -> str | None:
         raise FetchRefused("dns", f"「{show(host, 60)}」の番地を引けませんでした。")
     if not all(_public(ip) for ip in addresses):
         raise FetchRefused("private", f"「{show(host, 60)}」は、社内か自分の機械の番地を指しています。開きません。")
-    return str(addresses[0])
+    # つなぐのは、確かめた番地の1つ。IPv4 を先にする(IPv6 の出口が無い回線でも、取れるように)
+    return str(min(addresses, key=lambda ip: (ip.version, int(ip))))
 
 
 def system_resolve(host: str) -> list[str]:
@@ -131,7 +136,7 @@ class _Pinned(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
-def system_transport(url: str, address: str | None, timeout: int, max_bytes: int) -> Reply:
+def _transfer(url: str, address: str | None, timeout: int, max_bytes: int, deadline: float, opened: list) -> Reply:
     parts = urlsplit(url)
     if parts.scheme == "https":
         context = ssl.create_default_context()
@@ -139,10 +144,11 @@ def system_transport(url: str, address: str | None, timeout: int, max_bytes: int
             else http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout, context=context)
     else:
         conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
-    # 全体の待ち時間。1回の受信ごとの待ちだけだと、少しずつ送る相手に、いつまでも付き合うことになる
-    deadline = time.monotonic() + timeout * 3
+    opened.append(conn)
     try:
-        path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        # 日本語などをそのまま書いたパスは、% の形にしてから送る
+        safe = "/%:@!$&'()*+,;=~-._"
+        path = quote(parts.path or "/", safe=safe) + ("?" + quote(parts.query, safe=safe + "?") if parts.query else "")
         # 名乗りは、ふつうのツールとして。利用者や仕事が分かる字は入れない。縮めた中身は頼まない(ふくらむ量を読めない)
         conn.request("GET", path, headers={"User-Agent": "draft-flow/0.2 (+local tool)", "Accept": "text/html,text/plain", "Accept-Encoding": "identity"})
         r = conn.getresponse()
@@ -150,12 +156,13 @@ def system_transport(url: str, address: str | None, timeout: int, max_bytes: int
         while size <= max_bytes:
             if time.monotonic() > deadline:
                 raise TimeoutError("too slow")
-            chunk = r.read(min(65536, max_bytes + 1 - size))
+            # 届いた分だけを受け取る。「決めた量がそろうまで待つ」読み方だと、少しずつ送る相手に、期限を見ないまま付き合う
+            chunk = r.read1(min(65536, max_bytes + 1 - size))
             if not chunk:
                 break
             chunks.append(chunk)
             size += len(chunk)
-        if r.length:   # 言われた長さまで届かないうちに、切れた
+        if size <= max_bytes and r.length:   # 言われた長さまで届かないうちに、切れた
             raise http.client.IncompleteRead(b"")
         body = b"".join(chunks)
         return Reply(r.status, r.getheader("Content-Type", "") or "", r.getheader("Location", "") or "", body[:max_bytes], len(body) > max_bytes)
@@ -163,10 +170,53 @@ def system_transport(url: str, address: str | None, timeout: int, max_bytes: int
         conn.close()
 
 
+def system_transport(url: str, address: str | None, timeout: int, max_bytes: int) -> Reply:
+    # 全体の待ち時間(1回の待ちの3倍)。受信ごとの待ちだけだと、ヘッダや本文を1字ずつ送る相手に、いつまでも付き合うことになる。
+    # 別の糸で取りに行かせ、期限が来たら、つなぎを切って戻る
+    total = timeout * 3
+    box: dict = {}
+    opened: list = []
+
+    def work() -> None:
+        try:
+            box["reply"] = _transfer(url, address, timeout, max_bytes, time.monotonic() + total, opened)
+        except BaseException as e:   # 糸の中の失敗は、呼んだ側で上げなおす
+            box["error"] = e
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(total)
+    if t.is_alive():
+        for conn in opened:
+            try:
+                if conn.sock is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                conn.close()
+            except OSError:
+                pass
+        raise TimeoutError("too slow")
+    if "error" in box:
+        raise box["error"]
+    return box["reply"]
+
+
+def _hides(style: str) -> bool:
+    # コメントやエスケープをはさんだ書き方は、読み方がブラウザとずれる。隠したものとして扱う
+    return "\\" in style or "/*" in style or bool(_HIDE.search(style))
+
+
+_ZERO = r"[+-]?(?:0*\.0+|0+\.?0*)(?![\d.])"
+# 札に直接書いた隠し方のうち、よく使われる型。全部は並べきれない(仕様の「限界」に書く)
+_HIDE = re.compile(
+    rf"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|(?:font-size|opacity|width|height|max-width|max-height)\s*:\s*{_ZERO}"
+    rf"|font\s*:\s*{_ZERO}|:\s*-[0-9]{{3,}}|scale\w*\(\s*{_ZERO}|clip(?:-path)?\s*:", re.I)
+
+
 class _Text(HTMLParser):
     """札を外して、文だけにする。画面に出ない所は、文にしない。
 
-    見分けられるのは、札の種類と、札に直接書かれた隠し方まで。別の所に書かれた見た目の決まり(CSS)で隠した文は、見分けられない。
+    見分けられるのは、札の種類と、札に直接書かれた隠し方のうち主な型まで。別の所に書かれた見た目の決まり(CSS)で隠した文は、見分けられない。
+    読み方がブラウザとずれそうな形は、「隠れている」側に倒す(取れない文が出るほうを選ぶ)。
     """
 
     _SKIP = {"script", "style", "noscript", "template", "svg", "head", "title", "iframe", "object", "datalist", "dialog", "details",
@@ -175,60 +225,124 @@ class _Text(HTMLParser):
     _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param"}
     _BLOCK = {"p", "div", "br", "hr", "li", "ul", "ol", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "main", "aside", "nav",
               "header", "footer", "blockquote", "pre", "dd", "dt", "dl", "table", "form", "figure", "figcaption", "address"}
-    _HIDE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d])|opacity\s*:\s*0(?![.\d])", re.I)
+    # 閉じを省ける札。同じ札がすぐ内側で開いたら、前のものを閉じる(<p>…<p>…)
+    _AUTO = {"p", "li", "td", "th", "tr", "option", "dt", "dd"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
-        self.stack: list[tuple[str, bool]] = []   # 開いている札と、その中を隠すか
-        self.hidden = 0
-        self.odd = False
+        self.stack: list[str] = []                # 開いている札
+        self.where: dict[str, list[int]] = {}     # 札の名前 → 積みの中の位置(内側が後ろ)
+        self.hidden_from: int | None = None       # 隠している札のうち、いちばん外のものの位置
+        self.odd = ""
+
+    def _pop_to(self, i: int) -> None:
+        while len(self.stack) > i:
+            self.where[self.stack.pop()].pop()
+        if self.hidden_from is not None and self.hidden_from >= len(self.stack):
+            self.hidden_from = None
 
     def handle_starttag(self, tag, attrs):
         # 札の切れ目は、かならず空白にする。「1<b>0</b>年」が「10年」につながって、別の数として読まれるのを防ぐ
         self.parts.append("\n" if tag in self._BLOCK else " ")
         if tag in self._VOID:
             return
-        a = {k: (v or "") for k, v in attrs}
-        hide = tag in self._SKIP or "hidden" in a or a.get("aria-hidden", "").lower() == "true" or bool(self._HIDE.search(a.get("style", "")))
-        self.stack.append((tag, hide))
-        self.hidden += hide
+        if self.stack and (self.stack[-1] == "head" and tag == "body" or self.stack[-1] == tag and tag in self._AUTO):
+            self._pop_to(len(self.stack) - 1)
+        a: dict[str, str] = {}
+        for k, v in attrs:
+            a.setdefault(k, v or "")   # 同じ属性が2つ在れば、先のものを使う(ブラウザと同じ)
+        hide = tag in self._SKIP or "hidden" in a or a.get("aria-hidden", "").lower() == "true" or _hides(a.get("style", ""))
+        if len(self.stack) >= MAX_DEPTH:
+            self.odd = self.odd or "札の入れ子が深すぎます"
+            return
+        if hide and self.hidden_from is None:
+            self.hidden_from = len(self.stack)
+        self.where.setdefault(tag, []).append(len(self.stack))
+        self.stack.append(tag)
 
     def handle_startendtag(self, tag, attrs):
-        self.parts.append("\n" if tag in self._BLOCK else " ")
+        # <div hidden/> の「/」を、ブラウザは読みとばす(開いたままの札になる)。同じに扱う
+        self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
         self.parts.append("\n" if tag in self._BLOCK else " ")
         if tag in self._VOID:
             return
-        names = [t for t, _ in self.stack]
-        if tag not in names:
+        at = self.where.get(tag)
+        if not at:
             # 開いていない script や style の閉じ札は、入れ子に見せて中身を外に出す形。こういうページは、資料にしない
-            self.odd = self.odd or tag in self._RAW
+            if tag in self._RAW:
+                self.odd = self.odd or "開いていない script か style の閉じが在ります"
             return
-        # 閉じるのは、同じ名前の札まで。別の札の閉じで、隠している所から抜けさせない
-        while self.stack:
-            t, hide = self.stack.pop()
-            self.hidden -= hide
-            if t == tag:
-                break
+        # 隠している札が在るあいだは、それより外の札の閉じを受けない。外の札の閉じで、隠している所から抜けさせない
+        if self.hidden_from is not None and at[-1] < self.hidden_from:
+            return
+        self._pop_to(at[-1])
 
     def handle_data(self, data):
-        if not self.hidden:
+        if self.hidden_from is None:
             self.parts.append(data)
 
 
+class _MetaScan(HTMLParser):
+    """本文の頭から、文字コードの宣言を拾う。拾うのは、meta の札の charset 属性か、http-equiv="content-type" の中だけ。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.name: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "meta" or self.name is not None:
+            return
+        a: dict[str, str] = {}
+        for k, v in attrs:
+            a.setdefault(k, v or "")
+        if "charset" in a:
+            self.name = a["charset"].strip()
+        elif a.get("http-equiv", "").lower() == "content-type":
+            m = _HEADER_CHARSET.search(a.get("content", ""))
+            self.name = m.group(1) if m else None
+
+    handle_startendtag = handle_starttag
+
+
 def _codec(content_type: str, body: bytes) -> str:
+    # ブラウザと同じ順に決める。BOM → ヘッダ → 本文の頭の meta。順がずれると、見えている字と違う文を読むことになる
+    if body.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
     m = _HEADER_CHARSET.search(content_type)
     name = m.group(1) if m else None
-    if name is None:
-        m = _META_CHARSET.search(body[:2048])
-        name = m.group(1).decode("ascii") if m else "utf-8"
+    if name is None and not content_type.lower().startswith("text/plain"):
+        scan = _MetaScan()
+        try:
+            scan.feed(body[:1024].decode("latin-1"))
+        except Exception:   # 宣言を読めない頭は、宣言なしとして扱う
+            scan.name = None
+        name = scan.name
     try:
-        found = codecs.lookup(name).name
+        found = codecs.lookup(name or "utf-8").name
     except (LookupError, ValueError):
         return "utf-8"
     return found if found in _CODECS else "utf-8"
+
+
+_PROBES = ("<p>a</p><!-- HIDDEN", '<p>a</p><a title="HIDDEN', "<p>a</p><script>x</script HIDDEN", "<div><textarea></div>HIDDEN</textarea></div>")
+_parser_checked: bool | None = None
+
+
+def _parser_ok() -> bool:
+    """この Python の HTML の読み方で、隠れた文が外に出ないか。古い版は、閉じていないコメントなどを文として出す。"""
+    global _parser_checked
+    if _parser_checked is None:
+        ok = True
+        for probe in _PROBES:
+            t = _Text()
+            t.feed(probe)
+            t.close()
+            ok = ok and "HIDDEN" not in "".join(t.parts)
+        _parser_checked = ok
+    return _parser_checked
 
 
 def to_text(body: bytes, content_type: str) -> str:
@@ -236,12 +350,18 @@ def to_text(body: bytes, content_type: str) -> str:
     if content_type.lower().startswith("text/plain"):
         text = raw
     else:
+        if not _parser_ok():
+            raise FetchRefused("old_python", "この Python の版では、ページの隠れた文を見分けられません。Python を新しい版にしてから、やりなおしてください。")
         parser = _Text()
         parser.feed(raw)
         parser.close()
         if parser.odd:
-            raise FetchRefused("odd_html", "ページの形が崩れています(開いていない script か style の閉じが在ります)。資料にしません。")
+            raise FetchRefused("odd_html", f"ページの形が崩れています({parser.odd})。資料にしません。")
         text = "".join(parser.parts)
+    if _BIDI & set(text):
+        raise FetchRefused("odd_html", "ページに、字の並ぶ向きを変える字が在ります(画面の見え方と、取り出した文がずれます)。資料にしません。")
+    # タブや改ページは、字の切れ目。消すと「1(タブ)0」が「10」につながるので、先に空白にする
+    text = re.sub(r"[\t\x0b\x0c\x1c-\x1f\x85]", " ", text.replace("\r\n", "\n").replace("\r", "\n"))
     # 上付きの数字、丸数字、分数、ローマ数字は、字をそろえると、ふつうの数字になる(10² → 102)。数として読ませない
     text = "".join("〓" if unicodedata.category(ch) in ("No", "Nl") else ch for ch in text)
     text = "".join(ch for ch in text if ch == "\n" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
@@ -249,16 +369,28 @@ def to_text(body: bytes, content_type: str) -> str:
     return "\n".join(line for line in lines if line) + "\n"
 
 
-def fetch(url: str, rules: FlowRules, transport: Transport = system_transport, resolve: Resolver = system_resolve) -> Page:
-    current = urldefrag(url.strip()).url
+def _tidy(url: str) -> str:
+    """# より後ろを落とし、名前の大文字を小文字にそろえる(同じページを、書き方のちがいで2度取らない)。"""
+    if any(unicodedata.category(ch)[0] in "CZ" for ch in url):
+        return url   # 空白や制御の字は、読むときに黙って落とされる。そのまま次の確かめに渡して、断らせる
     try:
+        parts = urlsplit(urldefrag(url).url)
+        return parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower()).geturl()
+    except ValueError:
+        raise FetchRefused("bad_url", f"先の書き方が読めません: {show(url)}")
+
+
+def fetch(url: str, rules: FlowRules, transport: Transport = system_transport, resolve: Resolver = system_resolve) -> Page:
+    current = url.strip()
+    try:
+        current = _tidy(current)
         for _ in range(MAX_HOPS + 1):
             address = check_url(current, rules, resolve)
             reply = transport(current, address, rules.fetch_timeout, rules.max_bytes)
             if reply.status in (301, 302, 303, 307, 308):
                 if not reply.location:
                     raise FetchRefused("redirect", f"転送先が書かれていません: {show(current)}")
-                current = urldefrag(urljoin(current, reply.location.strip())).url
+                current = _tidy(urljoin(current, reply.location.strip()))
                 continue
             if reply.status != 200:
                 raise FetchRefused("status", f"ページが返りませんでした({reply.status}): {show(current)}")

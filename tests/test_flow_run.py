@@ -396,7 +396,8 @@ def test_command_limits_tools_per_role(work):
     r = flow_rules(work)
     researcher, writer = agents.build_command(r, "researcher"), agents.build_command(r, "writer")
     assert researcher[researcher.index("--tools") + 1] == "WebSearch,WebFetch"
-    assert researcher[researcher.index("--allowedTools") + 1] == "WebSearch,WebFetch"
+    # 見本の決まりは、自分の機械だけ。AI 自身がページを開く操作は、どの先にも許さない(探すことだけ)
+    assert researcher[researcher.index("--allowedTools") + 1] == "WebSearch"
     # 書く係は、何も操作できない
     assert writer[writer.index("--tools") + 1] == "" and "--allowedTools" not in writer
     for cmd in (researcher, writer):

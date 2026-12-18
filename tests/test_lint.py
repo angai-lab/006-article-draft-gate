@@ -55,7 +55,7 @@ def test_flow_never_approves_or_exports():
 
 
 def test_flow_has_no_business_words_and_only_standard_library():
-    stdlib = {"argparse", "codecs", "http", "ssl", "time", "unicodedata", "dataclasses", "hashlib", "html", "ipaddress", "json", "pathlib", "re", "socket", "subprocess", "sys", "tempfile", "tomllib", "typing", "urllib", "draft_gate"}
+    stdlib = {"argparse", "codecs", "http", "signal", "ssl", "threading", "time", "unicodedata", "dataclasses", "hashlib", "html", "ipaddress", "json", "pathlib", "re", "socket", "subprocess", "sys", "tempfile", "tomllib", "typing", "urllib", "draft_gate"}
     for p in FLOW:
         text = p.read_text(encoding="utf-8")
         for word in ("リフォーム", "浴室", "店長", "sample-reform", "ユニットバス"):

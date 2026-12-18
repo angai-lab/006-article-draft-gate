@@ -13,7 +13,7 @@ from typing import Callable
 
 from draft_gate.errors import GateError
 
-from .flowrules import FlowRules
+from .flowrules import LOCAL_HOSTS, FlowRules
 
 ROLES = {"researcher": "WebSearch,WebFetch", "writer": ""}
 _AUTH_WORDS = ("login", "log in", "authenticat", "unauthorized", "api key", "credential", "expired")
@@ -39,7 +39,13 @@ def build_command(rules: FlowRules, role: str) -> list[str]:
         "--output-format", "json",
     ]
     if tools:
-        cmd += ["--allowedTools", tools]
+        # 尋ねずに使ってよい操作。ページを開く操作は、決まりに書いた名前と、その下の名前だけ(ほかの先は、断られる)。
+        # 読んだページの文に動かされて、社内の先を開く・頼みの中身を外の先に送る、をさせない
+        allowed = ["WebSearch"]
+        for h in rules.hosts:
+            if h not in LOCAL_HOSTS:
+                allowed += [f"WebFetch(domain:{h})", f"WebFetch(domain:*.{h})"]
+        cmd += ["--allowedTools", ",".join(allowed)]
     return cmd
 
 
@@ -52,7 +58,7 @@ def call(rules: FlowRules, role: str, prompt: str, runner: Runner = subprocess.r
     with tempfile.TemporaryDirectory(prefix="draft-flow-") as empty:
         try:
             done = runner(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=rules.ai_timeout, cwd=empty)
-        except OSError:   # コマンドが無い、実行できない
+        except (OSError, ValueError):   # コマンドが無い、実行できない、指定に使えない字が在る
             raise AgentError("not_found", f"AI のコマンド「{cmd[0]}」を起動できません。入っているかを確かめるか、rules.toml の [flow] ai_command を直してください。")
         except subprocess.TimeoutExpired:
             raise AgentError("timeout", f"AI の答えが {rules.ai_timeout} 秒たっても返りませんでした。時間をおいて、やりなおしてください。")
@@ -60,7 +66,7 @@ def call(rules: FlowRules, role: str, prompt: str, runner: Runner = subprocess.r
         data = json.loads(done.stdout)
         text = data["result"]
         failed = bool(data.get("is_error")) or done.returncode != 0 or not isinstance(text, str)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         data, text, failed = {}, "", True
     if failed:
         seen = (str(text) + " " + (done.stderr or "") + " " + (done.stdout or "")[:400]).lower()
