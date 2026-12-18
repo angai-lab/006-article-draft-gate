@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "draft-gate"
+version = "0.1.0"
+description = "AI が書いた記事の下書きを資料と照らして確かめ、人が承認した版だけを書き出すローカルツール"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+# 依存なし。標準ライブラリだけで動く(入れるものが少ないほど、確かめることも少ない)
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+draft-gate = "draft_gate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

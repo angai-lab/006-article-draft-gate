@@ -1,0 +1,21 @@
+{
+  "good": [],
+  "bad-number": [
+    "C6",
+    "C6",
+    "C4"
+  ],
+  "bad-quote": [
+    "C5",
+    "C6",
+    "C6"
+  ],
+  "bad-link": [
+    "C7"
+  ],
+  "bad-words": [
+    "C6",
+    "C8",
+    "C8"
+  ]
+}

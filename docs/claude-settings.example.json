@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(*draft-gate approve*)",
+      "Bash(*draft_gate approve*)",
+      "Bash(*cmd_approve*)",
+      "Bash(*draft_gate.commands*)",
+      "Bash(*draft_gate.runlog*)",
+      "Bash(*log.jsonl*)",
+      "Edit(work/log.jsonl)",
+      "Write(work/log.jsonl)",
+      "Edit(work/rules.toml)",
+      "Write(work/rules.toml)",
+      "Edit(work/jobs/*/sources/**)",
+      "Write(work/jobs/*/sources/**)",
+      "Edit(work/jobs/*/out/**)",
+      "Write(work/jobs/*/out/**)",
+      "WebFetch",
+      "WebSearch"
+    ]
+  }
+}
