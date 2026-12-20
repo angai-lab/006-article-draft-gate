@@ -2,7 +2,7 @@
 
 > 案外。 / ANGAI. — 複雑な仕事を、シンプルに。
 
-> SOLUTION #006
+> SOLUTION #006 / 記事: https://note.com/angai_lab/n/n914cf7b90b20
 
 > 載せているコマンドは、同梱の架空の資料で実際に動かしたものです。
 > できていないこと・確かめていないことは、「先に知っておくこと」と [docs/test-report.md](docs/test-report.md) にまとめています。店・人・数字は、すべて架空です。
